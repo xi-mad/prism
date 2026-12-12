@@ -1,59 +1,71 @@
 package com.ximad.prism.controller;
 
-import com.ximad.prism.core.context.ProcessTrace;
 import com.ximad.prism.core.model.RecRequest;
-import com.ximad.prism.core.model.RecommendItem;
-import com.ximad.prism.engine.RecommendationService;
-import com.ximad.prism.plugin.*;
+import com.ximad.prism.engine.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.NoSuchElementException;
 
 @RestController
 @RequestMapping("/api")
 @RequiredArgsConstructor
 @Slf4j
-@CrossOrigin(origins = "*")
 public class RecommendController {
 
     private final RecommendationService recommendationService;
     
-    // 注入所有策略 Map
-    private final Map<String, IRecallStrategy> recallStrategies;
-    private final Map<String, IFilterStrategy> filterStrategies;
-    private final Map<String, IRankStrategy> rankStrategies;
-    private final Map<String, IRerankStrategy> rerankStrategies;
-    private final Map<String, IHydrationStrategy> hydrationStrategies;
-    private final Map<String, IProfileStrategy> profileStrategies;
-    private final Map<String, IExperimentStrategy> experimentStrategies;
+    private final PluginRegistry plugins;
+    private final ScenarioCatalog catalog;
+    private final PipelineMetrics metrics;
 
     /**
      * 使用自定义配置获取推荐
      */
     @PostMapping("/recommend")
-    public Map<String, Object> recommendWithConfig(@RequestBody RecommendRequest req) {
+    public ResponseEntity<Map<String, Object>> recommendWithConfig(@RequestBody RecommendRequest req) {
         log.info("API POST Request: userId={}", req.userId());
         
+        boolean debug = Boolean.TRUE.equals(req.debug());
         String config = req.config();
-        RecRequest request = new RecRequest(req.userId(), "1", req.scenario(), new HashMap<>(), 0, false);
-        RecommendationService.RecommendResult result = recommendationService.recommendWithTrace(request, config);
-        
+        Integer version = req.version();
+        var request = new RecRequest(req.userId(), "1", req.scenario(), new HashMap<>(), 0, debug);
+        RecommendationService.RecommendResult result;
+        if (config == null && req.scenario() != null) {
+            var published = catalog.resolve(req.scenario(), version);
+            version = published.revision().version();
+            result = recommendationService.recommendPublished(request, published);
+        } else {
+            if (version != null) throw new IllegalArgumentException("version requires scenario without inline config");
+            result = recommendationService.recommendWithTrace(request, config);
+        }
+
         Map<String, Object> response = new HashMap<>();
+        if (version != null) response.put("version", version);
         response.put("userId", req.userId());
         response.put("scenario", req.scenario());
         response.put("total", result.items().size());
         response.put("items", result.items());
         
-        if (req.debug()) {
+        if (debug) {
             response.put("trace", result.trace());
         }
         
-        return response;
+        response.put("status", result.status());
+        if (result.failedStage() != null) response.put("failedStage", result.failedStage());
+        if (result.error() != null) response.put("error", result.error());
+        int code = switch (result.status()) {
+            case SUCCESS, PARTIAL, SKIPPED -> 200;
+            case INVALID_CONFIG -> 400;
+            case FAILED -> 500;
+            case TIMEOUT -> 504;
+        };
+        return ResponseEntity.status(code).body(response);
     }
 
     /**
@@ -61,21 +73,40 @@ public class RecommendController {
      */
     @GetMapping("/strategies")
     public Map<String, Object> getStrategies() {
-        Map<String, Object> strategies = new HashMap<>();
-        strategies.put("recall", recallStrategies.keySet());
-        strategies.put("filter", filterStrategies.keySet());
-        strategies.put("rank", rankStrategies.keySet());
-        strategies.put("rerank", rerankStrategies.keySet());
-        strategies.put("hydration", hydrationStrategies.keySet());
-        strategies.put("profile", profileStrategies.keySet());
-        strategies.put("experiment", experimentStrategies.keySet());
-        return strategies;
+        return plugins.names();
     }
 
-    public record RecommendRequest(
-        String userId,
-        String scenario,
-        boolean debug,
-        String config
-    ) {}
+    @GetMapping("/plugins")
+    public List<PluginRegistry.Descriptor> descriptors() { return plugins.descriptors(); }
+
+    @GetMapping("/metrics")
+    public Map<String, PipelineMetrics.Sample> metrics() { return metrics.snapshot(); }
+
+    public record Publication(String config) {}
+
+    @PostMapping("/scenarios/{name}/versions")
+    public ScenarioCatalog.Versions publish(@PathVariable String name, @RequestBody Publication body) {
+        return catalog.publish(name, body.config());
+    }
+
+    @GetMapping("/scenarios/{name}/versions")
+    public ScenarioCatalog.Versions versions(@PathVariable String name) { return catalog.versions(name); }
+
+    @GetMapping("/scenarios/{name}/versions/{version}")
+    public ScenarioCatalog.Revision revision(@PathVariable String name, @PathVariable int version) {
+        return catalog.resolve(name, version).revision();
+    }
+
+    @PutMapping("/scenarios/{name}/active/{version}")
+    public ScenarioCatalog.Versions activate(@PathVariable String name, @PathVariable int version) {
+        return catalog.activate(name, version);
+    }
+
+    @ExceptionHandler({IllegalArgumentException.class, NoSuchElementException.class})
+    public ResponseEntity<Map<String, String>> invalid(RuntimeException e) {
+        return ResponseEntity.status(e instanceof NoSuchElementException ? 404 : 400)
+                .body(Map.of("error", e.getMessage()));
+    }
+
+    public record RecommendRequest(String userId, String scenario, Boolean debug, String config, Integer version) {}
 }
