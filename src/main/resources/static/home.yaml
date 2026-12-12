@@ -1,0 +1,32 @@
+scenarioId: home
+interceptors: [Performance, Exposure]
+timeouts: {default: 1000, RECALL: 500}
+experiments:
+  - id: feed
+    groups:
+      - {name: explore, range: "0-499"}
+      - {name: control, range: "500-999"}
+pipeline:
+  - {id: bucket, type: experiment, strategy: ExperimentStrategy}
+  - id: prepare
+    type: parallel
+    nodes:
+      - {id: profile, type: profile, strategy: MockProfile}
+      - {id: context, type: feature, strategy: RequestFeatures}
+  - id: retrieve
+    type: recall
+    steps:
+      - {name: VectorRecall, weight: 1.2}
+      - {name: HotRecall, weight: 1, params: {count: 30}}
+      - {name: UserInterestRecall, weight: 0.9}
+  - {id: merge, type: fusion, strategy: RRF, params: {k: 60}}
+  - {id: seen, type: filter, strategy: ExposureFilter}
+  - {id: coarse, type: rank, strategy: LinearModel, limit: 40}
+  - {id: fine, type: rank, strategy: MMoERank, limit: 25}
+  - id: explore
+    type: rerank
+    when: {experiment: feed, variant: explore}
+    strategy: ExplorationRerank
+    params: {insert_pos: 2}
+    limit: 25
+  - {id: details, type: hydration, strategy: DetailHydration}

@@ -6,23 +6,18 @@ import com.ximad.prism.core.model.RecommendItem;
 import com.ximad.prism.plugin.IPipelineInterceptor;
 import com.ximad.prism.service.*;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.annotation.AnnotationAwareOrderComparator;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 import java.util.concurrent.StructuredTaskScope;
-import java.util.stream.Collectors;
+
+import static com.ximad.prism.engine.ExecutionStatus.*;
+import static com.ximad.prism.engine.PipelineStage.*;
 
 @Component
-@Slf4j
 @RequiredArgsConstructor
 public class PipelineExecutor {
-
     private final ExperimentService shunting;
     private final ProfileService profiling;
     private final RecallService recalling;
@@ -30,95 +25,137 @@ public class PipelineExecutor {
     private final RankService ranking;
     private final RerankService reranking;
     private final HydrationService hydrating;
-    
-    // Spring 会将 Bean Name 作为 Map 的 Key 注入
-    private final Map<String, IPipelineInterceptor> interceptorMap;
+    private final EnrichmentService enrichment;
+    private final PipelineMetrics metrics;
 
-    public List<RecommendItem> execute() {
-        RecContext ctx = RecScope.CTX.get();
-        ctx.getTrace().log("Starting Pipeline Execution for User: " + ctx.getRequest().userId());
-        log.info("Starting Pipeline Execution for User: {}", ctx.getRequest().userId());
-
-        // 获取当前场景配置激活的拦截器实例，并按顺序排列（如果需要可以引进 Order 排序）
-        List<IPipelineInterceptor> activeInterceptors = getActiveInterceptors(ctx);
-
-        runStage(PipelineStage.EXPERIMENT, ctx, activeInterceptors, () -> shunting.shunt(ctx));
-        runStage(PipelineStage.PROFILE, ctx, activeInterceptors, () -> profiling.loadProfile(ctx));
-        runStage(PipelineStage.RECALL, ctx, activeInterceptors, () -> recalling.parallelRecall(ctx));
-        runStage(PipelineStage.FILTER, ctx, activeInterceptors, () -> filtering.applyFilters(ctx));
-        runStage(PipelineStage.RANK, ctx, activeInterceptors, () -> ranking.multiObjectiveRank(ctx));
-        runStage(PipelineStage.RERANK, ctx, activeInterceptors, () -> reranking.applyStrategy(ctx));
-        List<RecommendItem> result = runStageWithResult(PipelineStage.HYDRATION, ctx, activeInterceptors, () -> hydrating.fillAndRecord(ctx));
-
-        log.info("Pipeline Execution Completed. Result Size: {}", result.size());
-        ctx.getTrace().log("Pipeline Execution Completed. Result Size: " + result.size());
-        return result;
+    public List<RecommendItem> execute(ExecutionPlan plan) {
+        var ctx = RecScope.CTX.get();
+        ctx.setExperiments(plan.experiments());
+        for (var node : plan.nodes()) runNode(ctx, node, plan.interceptors());
+        plan.interceptors().forEach(h -> h.onSuccess(ctx));
+        return ctx.getCandidates();
     }
 
-    private List<IPipelineInterceptor> getActiveInterceptors(RecContext ctx) {
-        List<String> activeNames = ctx.getConfig().interceptors();
-        if (activeNames == null || activeNames.isEmpty() || interceptorMap == null) {
-            return Collections.emptyList();
-        }
-        List<IPipelineInterceptor> filtered = activeNames.stream()
-                .map(interceptorMap::get)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toList());
-                
-        // 按 @Order 或 Ordered 接口排序
-        AnnotationAwareOrderComparator.sort(filtered);
-        return filtered;
-    }
-
-    private void runStage(PipelineStage stage, RecContext ctx, List<IPipelineInterceptor> currentInterceptors, Runnable task) {
-        currentInterceptors.forEach(i -> i.preExecute(stage, ctx));
+    private void runNode(RecContext ctx, PipelineNode node, List<IPipelineInterceptor> hooks) {
+        var stage = node.stage();
+        var trace = ctx.getTrace();
+        long start = System.nanoTime();
+        trace.startStage(node.id(), stage, ctx.getCandidates().size());
+        var current = trace.current(stage);
         try {
-            Integer timeout = getTimeout(stage, ctx);
-            if (timeout != null && timeout > 0) {
-                try (var scope = StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAll(), 
-                        cfg -> cfg.withTimeout(Duration.ofMillis(timeout)))) {
-                    scope.fork(() -> {
-                        task.run();
-                        return null;
-                    });
-                    scope.join();
-                } catch (Exception e) {
-                    log.error("Stage {} execution failed or timed out after {}ms", stage, timeout, e);
-                }
-            } else {
-                task.run();
+            if (node.when() != null && !node.when().matches(ctx.assignments())) {
+                current.setStatus(SKIPPED);
+                return;
             }
+            hooks.forEach(h -> h.preExecute(stage, ctx));
+            if (node.timeoutMs() == null) {
+                executeStage(node, ctx, hooks);
+            } else {
+                try (var scope = StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow(),
+                        cfg -> cfg.withTimeout(Duration.ofMillis(node.timeoutMs())))) {
+                    scope.fork(() -> executeStage(node, ctx, hooks));
+                    scope.join();
+                }
+            }
+            hooks.forEach(h -> h.postExecute(stage, ctx));
+            if (ctx.getRequest().debugMode() && stage != PARALLEL) explain(ctx, node);
+            if (node.limit() != null && ctx.getCandidates().size() > node.limit()) {
+                ctx.setCandidates(new ArrayList<>(ctx.getCandidates().subList(0, node.limit())));
+            }
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                if (cause instanceof StageFailure failure) {
+                    current.setStatus(failure.status);
+                    throw failure;
+                }
+            }
+            current.setStatus(e instanceof StructuredTaskScope.TimeoutException ? TIMEOUT : FAILED);
+            throw new StageFailure(node, current.getStatus(), e);
         } finally {
-            currentInterceptors.forEach(i -> i.postExecute(stage, ctx));
+            trace.finishStage(stage, ctx.getCandidates());
+            metrics.record(stage.name(), current.getStatus(), start);
         }
     }
 
-    private <T> T runStageWithResult(PipelineStage stage, RecContext ctx, List<IPipelineInterceptor> currentInterceptors, java.util.function.Supplier<T> task) {
-        currentInterceptors.forEach(i -> i.preExecute(stage, ctx));
-        try {
-            Integer timeout = getTimeout(stage, ctx);
-            if (timeout != null && timeout > 0) {
-                try (var scope = StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAll(), 
-                        cfg -> cfg.withTimeout(Duration.ofMillis(timeout)))) {
-                    var subtask = scope.fork(task::get);
-                    scope.join();
-                    return subtask.get();
-                } catch (Exception e) {
-                    log.error("Stage {} execution failed or timed out after {}ms", stage, timeout, e);
-                    return null;
-                }
-            } else {
-                return task.get();
-            }
-        } finally {
-            currentInterceptors.forEach(i -> i.postExecute(stage, ctx));
+    private void explain(RecContext ctx, PipelineNode node) {
+        int pos = 0;
+        for (var item : ctx.getCandidates()) {
+            pos++;
+            var hit = ctx.getHits().get(item);
+            String detail = node.stage() == RECALL && hit != null ? hit.channel() + "#" + hit.position()
+                    : node.steps().getFirst().name();
+            String action = node.limit() != null && pos > node.limit() ? "TRUNCATED" : node.stage().name();
+            ctx.getTrace().decision(node.id(), item, action, pos, detail);
         }
     }
 
-    private Integer getTimeout(PipelineStage stage, RecContext ctx) {
-        if (ctx.getConfig() == null || ctx.getConfig().timeouts() == null) {
-            return null;
+    private void executeStage(PipelineNode node, RecContext ctx, List<IPipelineInterceptor> hooks) {
+        switch (node.stage()) {
+            case EXPERIMENT -> shunting.shunt(ctx, node);
+            case PROFILE -> profiling.loadProfile(ctx, node);
+            case RECALL -> recalling.parallelRecall(ctx, node);
+            case FILTER -> filtering.applyFilters(ctx, node);
+            case RANK -> ranking.multiObjectiveRank(ctx, node);
+            case RERANK -> reranking.applyStrategy(ctx, node);
+            case HYDRATION -> ctx.setCandidates(hydrating.fillAndRecord(ctx, node));
+            case FEATURE -> enrichment.load(ctx, node);
+            case FUSION -> enrichment.fuse(ctx, node);
+            case PARALLEL -> parallel(node, ctx, hooks);
         }
-        return ctx.getConfig().timeouts().get(stage.name());
+    }
+
+    private void parallel(PipelineNode group, RecContext ctx, List<IPipelineInterceptor> hooks) {
+        var branches = group.children().stream().map(_ -> ctx.fork()).toList();
+        try (var scope = StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow())) {
+            for (int i = 0; i < branches.size(); i++) {
+                var child = group.children().get(i);
+                var branch = branches.get(i);
+                scope.fork(() -> ScopedValue.where(RecScope.CTX, branch).run(() -> runNode(branch, child, hooks)));
+            }
+            scope.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Parallel group interrupted", e);
+        } finally {
+            branches.forEach(b -> ctx.getTrace().merge(b.getTrace()));
+        }
+
+        // Commit successful branches in declaration order only after all have joined.
+        var candidates = new ArrayList<RecommendItem>();
+        boolean recalled = false;
+        for (int i = 0; i < branches.size(); i++) {
+            var child = group.children().get(i);
+            var branch = branches.get(i);
+            var status = branch.getTrace().current(child.stage()).getStatus();
+            if (status == SKIPPED) continue;
+            if (status == PARTIAL) ctx.getTrace().current(PARALLEL).setStatus(PARTIAL);
+            switch (child.stage()) {
+                case PROFILE -> {
+                    ctx.setUserProfile(branch.getUserProfile());
+                    ctx.setExposureHistory(branch.getExposureHistory());
+                }
+                case FEATURE -> ctx.getRequestFeatures().putAll(branch.getLoadedFeatures());
+                case RECALL -> {
+                    if (!recalled) ctx.getHits().clear();
+                    recalled = true;
+                    candidates.addAll(branch.getCandidates());
+                    ctx.getHits().putAll(branch.getHits());
+                }
+                default -> throw new IllegalStateException("Unsupported parallel stage");
+            }
+        }
+        if (recalled) ctx.setCandidates(candidates);
+    }
+
+    static final class StageFailure extends RuntimeException {
+        final PipelineStage stage;
+        final ExecutionStatus status;
+
+        StageFailure(PipelineNode node, ExecutionStatus status, Exception cause) {
+            super(node.id() + " (" + node.stage() + ") " + status, cause);
+            this.stage = node.stage();
+            this.status = status;
+        }
     }
 }

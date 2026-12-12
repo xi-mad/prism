@@ -1,6 +1,8 @@
 package com.ximad.prism.core.context;
 
 import com.ximad.prism.engine.PipelineStage;
+import com.ximad.prism.engine.ExecutionStatus;
+import com.ximad.prism.core.model.RecommendItem;
 import lombok.*;
 import org.slf4j.helpers.MessageFormatter;
 
@@ -14,27 +16,65 @@ import java.util.*;
 public class ProcessTrace {
 
     // 阶段明细 [Stage -> Metrics]
-    private final Map<PipelineStage, StageMetrics> stages = Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Map<String, StageMetrics> nodes = Collections.synchronizedMap(new LinkedHashMap<>());
 
     // 全局日志记录
     private final List<String> globalLogs = Collections.synchronizedList(new ArrayList<>());
 
-    public void startStage(PipelineStage stage) {
-        stages.put(stage, new StageMetrics(stage));
+    @Getter(AccessLevel.NONE)
+    private final Map<PipelineStage, StageMetrics> latest = new EnumMap<>(PipelineStage.class);
+    private final Map<String, List<Decision>> explain = new LinkedHashMap<>();
+    public record Decision(String node, String action, int position, double score, String detail) {}
+
+    public StageMetrics current(PipelineStage stage) { return latest.get(stage); }
+
+    public void merge(ProcessTrace branch) {
+        nodes.putAll(branch.nodes);
+        globalLogs.addAll(branch.globalLogs);
+        branch.explain.forEach((id, decisions) ->
+                explain.computeIfAbsent(id, _ -> new ArrayList<>()).addAll(decisions));
     }
 
-    public void endStage(PipelineStage stage, List<String> inputIds, List<String> outputIds) {
-        StageMetrics metrics = stages.get(stage);
-        if (metrics != null) {
-            metrics.complete(inputIds, outputIds);
+    public void decision(String node, RecommendItem item, String action, int position, String detail) {
+        explain.computeIfAbsent(item.getId(), _ -> new ArrayList<>())
+                .add(new Decision(node, action, position, item.getScore(), detail));
+    }
+
+    public void startStage(String id, PipelineStage stage, int inputCount) {
+        var metrics = new StageMetrics(stage);
+        metrics.inputCount = inputCount;
+        nodes.put(id, metrics);
+        latest.put(stage, metrics);
+    }
+
+    public void captureInput(PipelineStage stage, List<RecommendItem> items) {
+        var metrics = current(stage);
+        metrics.captureIds = true;
+        metrics.inputIds = ids(items);
+    }
+
+    public void finishStage(PipelineStage stage, List<RecommendItem> items) {
+        var metrics = current(stage);
+        metrics.duration = (System.nanoTime() - metrics.startedNanos) / 1_000_000;
+        if (metrics.status == ExecutionStatus.SUCCESS || metrics.status == ExecutionStatus.PARTIAL) {
+            metrics.outputCount = items.size();
+            if (metrics.captureIds) metrics.outputIds = ids(items);
         }
+    }
+
+    private static List<String> ids(List<RecommendItem> items) {
+        return items == null ? List.of() : items.stream().map(RecommendItem::getId).toList();
+    }
+
+    public boolean hasPartialResults() {
+        return nodes.values().stream().anyMatch(m -> m.status == ExecutionStatus.PARTIAL);
     }
 
     /**
      * 记录插件的核心指标（耗时、数量）
      */
     public void recordPlugin(PipelineStage stage, String pluginName, long latencyMs, int currentSize) {
-        StageMetrics stageMetrics = stages.get(stage);
+        StageMetrics stageMetrics = current(stage);
         if (stageMetrics != null) {
             PluginMetrics pm = stageMetrics.getOrCreatePlugin(pluginName);
             pm.setLatency(latencyMs);
@@ -46,7 +86,7 @@ public class ProcessTrace {
      * 记录属于指定阶段的通用日志
      */
     public void log(PipelineStage stage, String format, Object... args) {
-        StageMetrics metrics = stages.get(stage);
+        StageMetrics metrics = current(stage);
         if (metrics == null) return;
 
         // 自动魔法：检查当前线程是否处于某个插件的作用域内
@@ -71,8 +111,8 @@ public class ProcessTrace {
 
     public String printSummary() {
         StringBuilder sb = new StringBuilder("Pipeline Funnel: ");
-        stages.forEach((s, m) -> sb.append(String.format("[%s: %dms, %d->%d] ",
-                s, m.getDuration(), m.getInputIds().size(), m.getOutputIds().size())));
+        nodes.forEach((s, m) -> sb.append(String.format("[%s %s: %dms, %d->%d] ",
+                s, m.getStatus(), m.getDuration(), m.getInputCount(), m.getOutputCount())));
         return sb.toString();
     }
 
@@ -83,6 +123,13 @@ public class ProcessTrace {
         private LocalDateTime now = LocalDateTime.now();
         private long startTime = System.currentTimeMillis();
         private long duration;
+        private int inputCount;
+        private int outputCount;
+        @Getter(AccessLevel.NONE)
+        private final long startedNanos = System.nanoTime();
+        @Getter(AccessLevel.NONE)
+        private boolean captureIds;
+        private ExecutionStatus status = ExecutionStatus.SUCCESS;
 
         private List<String> inputIds = new ArrayList<>();
         private List<String> outputIds = new ArrayList<>();
@@ -96,12 +143,6 @@ public class ProcessTrace {
             return plugins.computeIfAbsent(name, PluginMetrics::new);
         }
 
-        public void complete(List<String> in, List<String> out) {
-            this.duration = System.currentTimeMillis() - startTime;
-            this.inputIds = in != null ? new ArrayList<>(in) : Collections.emptyList();
-            this.outputIds = out != null ? new ArrayList<>(out) : Collections.emptyList();
-        }
-
         public void addLog(String msg) {
             LocalDateTime now = LocalDateTime.now();
             logs.add(String.format("[%tF %tT] %s", now, now, msg));
@@ -112,6 +153,7 @@ public class ProcessTrace {
     @NoArgsConstructor
     public static class PluginMetrics {
         private String name;
+        private ExecutionStatus status = ExecutionStatus.SUCCESS;
         private long latency;
         private int currentSize;
         private final List<String> logs = Collections.synchronizedList(new ArrayList<>());

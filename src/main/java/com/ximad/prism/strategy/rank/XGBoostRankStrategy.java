@@ -1,6 +1,6 @@
 package com.ximad.prism.strategy.rank;
 
-import com.ximad.prism.config.model.RankConfig;
+import com.ximad.prism.config.model.StepConfig;
 import com.ximad.prism.core.context.RecContext;
 import com.ximad.prism.core.model.RecommendItem;
 import com.ximad.prism.plugin.IRankStrategy;
@@ -12,7 +12,7 @@ import org.springframework.stereotype.Component;
 @Component("XGBoostRank")
 public class XGBoostRankStrategy implements IRankStrategy {
     @Override
-    public void rank(RecContext ctx, RankConfig config) {
+    public void rank(RecContext ctx, StepConfig config) {
         for (RecommendItem item : ctx.getCandidates()) {
             // 模拟特征提取和特征工程
             double userFactor = item.getId().hashCode() % 10 / 10.0;

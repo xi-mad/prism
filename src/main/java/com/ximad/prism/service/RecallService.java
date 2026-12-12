@@ -1,21 +1,21 @@
 package com.ximad.prism.service;
 
-import com.ximad.prism.config.model.ConditionalStageConfig;
 import com.ximad.prism.config.model.StepConfig;
 import com.ximad.prism.core.context.PluginContext;
 import com.ximad.prism.core.context.RecContext;
 import com.ximad.prism.core.model.RecommendItem;
+import com.ximad.prism.engine.ExecutionStatus;
 import com.ximad.prism.engine.PipelineStage;
+import com.ximad.prism.engine.PluginRegistry;
+import com.ximad.prism.engine.PipelineNode;
 import com.ximad.prism.plugin.IRecallStrategy;
+import com.ximad.prism.plugin.IFusionStrategy.Hit;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.StructuredTaskScope;
 
 @Service
@@ -23,42 +23,53 @@ import java.util.concurrent.StructuredTaskScope;
 @RequiredArgsConstructor
 public class RecallService {
 
-    private final Map<String, IRecallStrategy> strategies;
+    private final PluginRegistry registry;
 
-    public void parallelRecall(RecContext ctx) {
-        ConcurrentLinkedQueue<RecommendItem> collected = new ConcurrentLinkedQueue<>();
-        
-        List<ConditionalStageConfig> configs = ctx.getConfig().recall();
-        Map<String, String> expAssignments = ctx.getExpConfig() != null 
-            ? ctx.getExpConfig().getExperimentAssignments() 
-            : Collections.emptyMap();
-        
-        List<StepConfig> steps = ConditionalStageConfig.findMatchingSteps(configs, expAssignments);
+    public void parallelRecall(RecContext ctx, PipelineNode node) {
+        var steps = node.steps();
         if (steps.isEmpty()) return;
 
+        // Keep the channel name with its task and merge in configuration order.
+        record Channel(StepConfig step, StructuredTaskScope.Subtask<List<RecommendItem>> task) {}
         try (var scope = StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAll())) {
-            for (StepConfig step : steps) {
-                IRecallStrategy strategy = strategies.get(step.name());
-                if (strategy != null) {
-                    scope.fork(() -> {
-                        // 【核心改动】：绑定当前插件名称到作用域
-                        return ScopedValue.where(PluginContext.CURRENT_PLUGIN_NAME, step.name()).call(() -> {
-                            long start = System.currentTimeMillis();
-                            List<RecommendItem> items = strategy.recall(ctx, step);
-                            long latency = System.currentTimeMillis() - start;
-
-                            ctx.getTrace().recordPlugin(PipelineStage.RECALL, step.name(), latency, items.size());
-                            collected.addAll(items);
-                            return null;
-                        });
-                    });
-                }
+            var channels = new ArrayList<Channel>();
+            for (var step : steps) {
+                channels.add(new Channel(step, scope.fork(() -> recall(ctx, step))));
             }
             scope.join();
-        } catch (Exception e) {
-            log.error("Recall Error", e);
-        }
 
-        ctx.setCandidates(new ArrayList<>(collected));
+            ctx.getHits().clear();
+            var collected = new ArrayList<RecommendItem>();
+            int failed = 0;
+            for (var channel : channels) {
+                var task = channel.task();
+                if (task.state() == StructuredTaskScope.Subtask.State.SUCCESS) {
+                    int position = 0;
+                    for (var item : task.get()) {
+                        var hit = new Hit(channel.step().name(),
+                                ++position, channel.step().weight(), item);
+                        ctx.getHits().put(item, hit);
+                        collected.add(item);
+                    }
+                } else {
+                    failed++;
+                    log.warn("Recall channel {} failed", channel.step().name(), task.exception());
+                }
+            }
+            if (failed == channels.size()) throw new IllegalStateException("All recall channels failed");
+            if (failed > 0) {
+                var metrics = ctx.getTrace().current(PipelineStage.RECALL);
+                if (metrics != null) metrics.setStatus(ExecutionStatus.PARTIAL);
+            }
+            ctx.setCandidates(collected);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Recall interrupted", e);
+        }
+    }
+
+    private List<RecommendItem> recall(RecContext ctx, StepConfig step) {
+        return PluginContext.execute(ctx, PipelineStage.RECALL, step.name(),
+                () -> List.copyOf(registry.get(PipelineStage.RECALL, step.name(), IRecallStrategy.class).recall(ctx, step)));
     }
 }

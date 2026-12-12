@@ -1,7 +1,6 @@
 package com.ximad.prism.strategy.experiment;
 
 import com.ximad.prism.config.model.ExperimentDef;
-import com.ximad.prism.config.model.ScenarioConfig;
 import com.ximad.prism.config.model.StepConfig;
 import com.ximad.prism.core.context.RecContext;
 import com.ximad.prism.core.model.ExpConfig;
@@ -30,8 +29,7 @@ public class ExperimentStrategy implements IExperimentStrategy {
             userId = "guest";
         }
 
-        ScenarioConfig scenarioConfig = ctx.getConfig();
-        List<ExperimentDef> experiments = scenarioConfig.experiments();
+        List<ExperimentDef> experiments = ctx.getExperiments();
 
         if (experiments == null || experiments.isEmpty()) {
             log.debug("No experiments defined in config, skipping shunting");
@@ -59,7 +57,7 @@ public class ExperimentStrategy implements IExperimentStrategy {
     private String shuntUser(String userId, ExperimentDef exp) {
         // 使用 userId + experimentId 作为哈希种子，确保实验之间不耦合
         String seed = userId + "_" + exp.id();
-        int bucket = Math.abs(seed.hashCode()) % TOTAL_BUCKETS;
+        int bucket = (int) (Math.abs((long) seed.hashCode()) % TOTAL_BUCKETS);
 
         if (exp.groups() == null) {
             return "default";
