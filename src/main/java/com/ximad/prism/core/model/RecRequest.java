@@ -10,4 +10,7 @@ public record RecRequest(
         int limit,
         boolean debugMode
 ) {
+    public RecRequest {
+        deviceMeta = deviceMeta == null ? Map.of() : Map.copyOf(deviceMeta);
+    }
 }

@@ -46,6 +46,9 @@ public class MockProfileStrategy implements IProfileStrategy {
             ctx.setUserProfile(profile);
 
             ctx.getTrace().log(PipelineStage.PROFILE, "get user: {} profile success", userId);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Profile interrupted", e);
         } catch (Exception e) {
             ctx.setUserProfile(new UserProfile(Collections.emptyList(), new float[0], Collections.emptySet(), Collections.emptySet(), "Unknown"));
             log.error("get user profile failed", e);

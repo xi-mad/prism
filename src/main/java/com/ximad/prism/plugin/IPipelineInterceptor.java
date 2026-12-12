@@ -13,7 +13,10 @@ public interface IPipelineInterceptor {
     default void preExecute(PipelineStage stage, RecContext ctx) {}
 
     /**
-     * 阶段执行后
+     * 仅在阶段执行成功后调用
      */
     default void postExecute(PipelineStage stage, RecContext ctx) {}
+
+    /** Runs after every stage and its post-execution hooks have succeeded. */
+    default void onSuccess(RecContext ctx) {}
 }
