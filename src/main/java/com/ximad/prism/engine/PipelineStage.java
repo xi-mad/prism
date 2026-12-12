@@ -10,5 +10,6 @@ public enum PipelineStage {
     FILTER,
     RANK,
     RERANK,
-    HYDRATION
+    HYDRATION,
+    FEATURE, FUSION, PARALLEL
 }
