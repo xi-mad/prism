@@ -9,6 +9,10 @@ public record ExperimentDef(
     String id,          // 实验唯一标识
     List<Variant> groups // 实验分组定义
 ) {
+    public ExperimentDef {
+        if (groups != null) groups = List.copyOf(groups);
+    }
+
     /**
      * 分组定义
      * @param name 分组名称 (如 "control", "test_v1")
