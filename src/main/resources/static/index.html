@@ -161,89 +161,15 @@
     </div>
 
     <script>
-      const DEFAULT_CONFIG = `scenarioId: "home_mixed_feed"
-params:
-  total_timeout: 300
-  
-interceptors: ["Performance", "Deduplication", "Exposure"]
-
-timeouts:
-  RECALL: 200
-  RANK: 50
-  FILTER: 30
-  HYDRATION: 100
-
-experiments:
-  - id: "recall_exp"
-    groups:
-      - name: "full"
-        range: "0-499"
-      - name: "minimal"
-        range: "500-999"
-  - id: "rank_exp"
-    groups:
-      - name: "simple"
-        range: "0-299"
-      - name: "mmoe"
-        range: "300-999"
-    
-experiment:
-  - steps:
-      - name: "ExperimentStrategy"
-        params: {}
-        
-profile:
-  - steps:
-      - name: "MockProfile"
-        params: {}
-        
-filters:
-  - steps:
-      - name: "ExposureFilter"
-        params: {}
-        
-rerank:
-  - steps:
-      - name: "DiversityRerank"
-        params: {}
-      - name: "ExplorationRerank"
-        params: { insert_pos: 2 }
-      - name: "TruncateRerank"
-        params: { limit: 25 }
-        
-hydration:
-  - steps:
-      - name: "MockHydration"
-        params: {}
-    
-recall:
-  - when: { experiment: "recall_exp", variant: "full" }
-    steps:
-      - name: "VectorRecall"
-        params: { timeout: 100 }
-  - when: { experiment: "recall_exp", variant: "minimal" }
-    steps:
-      - name: "CrossDomainRecall"
-        params: { target_biz: "HOUSE" }
-  - steps:
-      - name: "UserInterestRecall"
-        params: {}
-      - name: "HotRecall"
-        params: { count: 30 }
-
-ranking:
-  - when: { experiment: "rank_exp", variant: "simple" }
-    modelId: "SimpleRank"
-    fusionFormula: "pctr * 100"
-  - when: { experiment: "rank_exp", variant: "mmoe" }
-    modelId: "MMoERank"
-    fusionFormula: "pctr * 100 + pcvr * 50"`;
-
       let availableStrategies = {};
-      document.getElementById("yamlEditor").value = DEFAULT_CONFIG;
-
-      function resetConfig() {
-        document.getElementById("yamlEditor").value = DEFAULT_CONFIG;
+      async function resetConfig() {
+        try {
+          const response = await fetch("/home.yaml");
+          if (!response.ok) throw new Error("加载示例失败");
+          document.getElementById("yamlEditor").value = await response.text();
+        } catch (error) {
+          document.getElementById("traceContent").textContent = error.message;
+        }
       }
 
       async function loadStrategies() {
@@ -259,6 +185,8 @@ ranking:
       function renderStrategies() {
         const grid = document.getElementById("strategiesGrid");
         const stageLabels = {
+          feature: "🧩 特征",
+          fusion: "🔗 融合",
           recall: "🎯 召回",
           filter: "🔽 过滤",
           rank: "📊 排序",
@@ -329,14 +257,16 @@ ranking:
           const response = await fetch("/api/recommend", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ userId, scenario: "custom", debug, config }),
+            body: JSON.stringify({ userId, scenario: "home", debug, config }),
           });
           const data = await response.json();
 
           document.getElementById("resultCount").textContent =
-            `${data.total} 条`;
+            `${data.total ?? 0} 条${data.status === "PARTIAL" ? "（部分召回失败）" : ""}`;
 
-          if (data.items && data.items.length > 0) {
+          if (!response.ok) {
+            results.textContent = data.error || `请求失败 (${response.status})`;
+          } else if (data.items && data.items.length > 0) {
             results.innerHTML = data.items
               .map(
                 (item, index) => `
@@ -365,7 +295,7 @@ ranking:
             traceContent.textContent = "未返回 Trace (请勾选 Debug 模式)";
           }
         } catch (error) {
-          results.innerHTML = `<div class="col-span-full text-center py-20 text-red-400">请求失败: ${error.message}</div>`;
+          results.textContent = `请求失败: ${error.message}`;
           traceContent.textContent = `错误: ${error.message}`;
         } finally {
           btn.disabled = false;
@@ -386,6 +316,7 @@ ranking:
         }
       });
 
+      resetConfig();
       loadStrategies();
     </script>
   </body>
