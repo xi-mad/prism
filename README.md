@@ -47,7 +47,33 @@ git clone https://github.com/xi-mad/prism.git
 cd prism
 # 使用 JDK 25，Maven 已配置预览特性
 mvn test
-mvn spring-boot:run
+# 启动 Web 演示（首次启动前先安装 prism-core 到本地仓库）
+mvn -pl prism-core install -DskipTests && mvn -pl prism-demo spring-boot:run
+```
+
+### 纯 Java 嵌入（`prism-core` 零 Spring 依赖）
+
+在业务项目中仅引入 `prism-core`（~96 KB，运行时只依赖 Jackson + SLF4J）：
+
+```xml
+<dependency>
+    <groupId>com.ximad</groupId>
+    <artifactId>prism-core</artifactId>
+    <version>0.4.0-SNAPSHOT</version>
+</dependency>
+```
+
+```java
+Prism prism = Prism.builder()
+        .withBuiltins() // 内置 ExperimentStrategy / MaxScore / WeightedScore / RRF / Performance / Deduplication
+        .recall("HotRecall", (ctx, step) -> List.of(new RecommendItem("item-1", "JOB")))
+        .fusion("CombMNZ", (hits, params) ->
+                hits.stream().mapToDouble(h -> h.weight() * h.item().getScore()).sum() * hits.size())
+        .build();
+
+var result = prism.recommendWithTrace(
+        new RecRequest("alice", "1", "home", Map.of(), 20, true),
+        "pipeline: [{id: r, type: recall, strategy: HotRecall}]");
 ```
 
 ## 🌐 Web 演示
@@ -85,10 +111,10 @@ pipeline:
   - {id: details, type: hydration, strategy: DetailHydration}
 ```
 
-完整实验配置见 [home.yaml](src/main/resources/static/home.yaml)。Web 编辑器和启动模拟共用这份文件。使用 JDK 25 执行 `mvn clean package` 后，可以单独运行模拟：
+完整实验配置见 [home.yaml](prism-demo/src/main/resources/static/home.yaml)。Web 编辑器和启动模拟共用这份文件。使用 JDK 25 执行 `mvn clean package` 后，可以单独运行模拟：
 
 ```bash
-java --enable-preview -jar target/prism-0.4.0-SNAPSHOT.jar --prism.simulate=true --spring.main.web-application-type=none
+java --enable-preview -jar prism-demo/target/prism-demo-0.4.0-SNAPSHOT.jar --prism.simulate=true --spring.main.web-application-type=none
 ```
 
 ### 节点语义
@@ -97,7 +123,7 @@ java --enable-preview -jar target/prism-0.4.0-SNAPSHOT.jar --prism.simulate=true
 - `experiment` 根据 `experiments[].groups` 分配 0–999 桶。后续节点用 `when: {experiment: feed, variant: explore}` 选择分支。每个条件单独判断，未命中记为 `SKIPPED`。无条件节点始终执行。
 - `parallel.nodes` 支持画像、请求特征和召回。一个组最多一个画像节点。兄弟节点独立运行，全部成功后按声明顺序合并，依赖同组结果的步骤放到组后。多路召回用一个 `recall.steps` 可保留部分成功通道，独立召回节点会替换已有候选。
 - `fusion` 按物料 ID 合并理由，特征冲突时优先保留首条。支持最大分数 `MaxScore`、加权求和 `WeightedScore`、按通道排名求和 `RRF`。RRF 每个命中的贡献为 `weight / (k + position)`，位置从 1 开始。使用融合时省略 `Deduplication` 拦截器。
-- `feature` 按插件名和参数在单次请求内复用结果。批量推理合并请求特征和物料特征，同名时物料优先。内置 `LinearModel` 为本地示例，`MMoERank` 等仍为模拟策略。
+- `feature` 按插件名和参数在单次请求内复用结果。批量推理合并请求特征和物料特征，同名时物料优先。`prism-demo` 中的 `LinearModel` 为本地批量推理示例，`MMoERank` 等为模拟策略。
 - `timeoutMs` 覆盖 `timeouts` 的大写阶段名，阶段名覆盖 `default`，单位为正整数毫秒。超时覆盖节点任务，外部调用需设置独立超时并响应中断。
 
 ### 接口与场景版本
@@ -117,7 +143,7 @@ java --enable-preview -jar target/prism-0.4.0-SNAPSHOT.jar --prism.simulate=true
 
 ```bash
 base=http://localhost:9990/api
-python3 -c 'import json,sys; print(json.dumps({"config":sys.stdin.read()}))' < src/main/resources/static/home.yaml |
+python3 -c 'import json,sys; print(json.dumps({"config":sys.stdin.read()}))' < prism-demo/src/main/resources/static/home.yaml |
   curl -sS "$base/scenarios/home/versions" -H 'Content-Type: application/json' --data-binary @-
 curl -sS "$base/recommend" -H 'Content-Type: application/json' \
   -d '{"scenario":"home","userId":"alice","version":1,"debug":true}'
@@ -144,25 +170,35 @@ curl -sS -X PUT "$base/scenarios/home/active/1"
 
 ### 添加插件
 
-将策略接口的实现注册为命名 Spring Bean。可实现 `PluginRegistry.Parameterized` 声明参数类型、默认值和整数下限，注册中心会在编译时检查已声明参数，插件负责应用默认值。新增请求特征实现 `IFeatureStrategy`，融合实现 `IFusionStrategy`，模型推理实现 `InferenceClient`。推理结果必须与输入行数和顺序一致，每个分数都必须为有限数值。
+- **纯 Java 接入**：实现对应策略接口（如 `IRecallStrategy`、`IFusionStrategy`、`InferenceClient`），通过 `Prism.builder()` 注册；如需编译期参数校验，同时实现 `PluginRegistry.Parameterized`。
+- **Spring Boot 接入**：将策略或拦截器注册为命名 Spring Bean，`PrismAutoConfiguration` 会自动装配到 `Prism`（可覆盖或补充 `.withBuiltins()`）。
+
+推理结果必须与输入行数和顺序一致，每个分数都必须为有限数值。
 
 ## 🔧 技术栈
 
-- **Java 25** - 使用虚拟线程实现高并发召回
-- **Spring Boot 4** - 依赖注入、自动配置
-- **策略模式** - 每个阶段可插拔
+- **Java 25 LTS** - 虚拟线程、结构化并发（`StructuredTaskScope`）、`ScopedValue`
+- **prism-core** - 纯 Java 轻量核心（仅依赖 Jackson + SLF4J，零 Spring）
+- **prism-demo** - 薄 Spring Boot 4 Web 演示壳
 
 ## 📁 项目结构
 
 ```
-src/main/java/com/ximad/prism/
-├── config/     # 配置模型
-├── controller/ # REST API
-├── core/       # 核心模型 (Context, Request, Item)
-├── engine/     # 引擎 (Service, Executor)
-├── plugin/     # 策略接口
-├── service/    # 各阶段服务
-└── strategy/   # 策略实现
+prism-core/src/main/java/com/ximad/prism/
+├── Prism.java  # 统一门面 + Builder
+├── builtin/    # 内置通用组件 (RRF/WeightedScore/MaxScore, Experiment, Dedup, Performance)
+├── config/     # 配置模型 (ScenarioConfig)
+├── core/       # 领域模型与上下文 (RecContext, ProcessTrace, UserProfile, ExpConfig)
+├── engine/     # 编译、执行、注册表、场景目录与指标
+└── plugin/     # 策略与拦截器扩展接口
+
+prism-demo/src/main/java/com/ximad/prism/demo/
+├── PrismApplication.java       # Spring Boot 启动类
+├── PrismAutoConfiguration.java # Spring Bean 自动装配到 Prism
+├── RecommendController.java    # REST API
+├── AppSimulation.java          # 命令行模拟
+├── ExposureInterceptor.java    # 演示曝光拦截器
+└── DemoStrategies.java         # 演示策略集
 ```
 
 ## 🤝 贡献
